@@ -19,6 +19,12 @@ supports the normal 50 MHz high-speed mode.
 The `sdfat_sdcard_rp2350.cpp` driver implements automatic communication check and reduces the clock
 rate if needed. Early 2000s MMC cards do not support clock rates over 20 MHz.
 
+The SdFat driver can also buffer writes. When enabled with `rp2350_sdio_sdfat_set_write_buffering()`,
+`writeSectors()` copies the end of the request to a buffer and returns while the card is still being
+written. The write is completed by the DMA interrupt handler. If the card reports an error, the sectors
+are written again before any other access to the card. Call `rp2350_sdio_sdfat_poll()` from the main
+loop so that a failed write is retried promptly.
+
 ## History
 
 This library has been developed by Rabbit Hole Computing™ for use in its [ZuluSCSI firmware](https://github.com/ZuluSCSI/ZuluSCSI-firmware). It is a redesigned version of our earlier RP2040 SDIO library.
