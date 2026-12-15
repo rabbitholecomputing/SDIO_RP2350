@@ -940,6 +940,10 @@ sdio_status_t rp2350_sdio_tx_start(const uint8_t *buffer, uint32_t num_blocks, u
     g_sdio.blocks_checksumed = 0;
     g_sdio.checksum_errors = 0;
 
+    // The interrupt handler sets the status of each block. Clear any error from a previous
+    // transfer so that it is not reported for this one.
+    g_sdio.wr_status = SDIO_OK;
+
     // Compute first block checksum
     sdio_compute_next_tx_checksum();
 
@@ -998,7 +1002,9 @@ sdio_status_t check_sdio_write_response(uint32_t card_response)
     }
 }
 
-// When a block finishes, this IRQ handler starts the next one
+// When a block finishes, this IRQ handler starts the next one.
+// For transmission it also waits for the card response of each block, so a write completes
+// in the background without rp2350_sdio_tx_poll() being called.
 static void rp2350_sdio_dma_irq()
 {
     dma_irqn_acknowledge_channel(SDIO_DMAIRQ_IDX, SDIO_DMACH_B);

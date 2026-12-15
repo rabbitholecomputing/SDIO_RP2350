@@ -144,6 +144,14 @@ typedef enum {
 #define SDIO_SDFAT_PREFETCH_BUFFER 1024
 #endif
 
+// Write buffer in SdioCard, bytes. It shares memory with the prefetch buffer, and the shared
+// buffer is as large as the larger of the two settings.
+// Writes are buffered only while enabled with rp2350_sdio_sdfat_set_write_buffering().
+// Set to 0 to disable
+#ifndef SDIO_SDFAT_WRITE_BUFFER
+#define SDIO_SDFAT_WRITE_BUFFER SDIO_SDFAT_PREFETCH_BUFFER
+#endif
+
 // Number of retries for sector read/write
 #ifndef SDIO_MAX_RETRYCOUNT
 #define SDIO_MAX_RETRYCOUNT 1
@@ -236,9 +244,13 @@ sdio_status_t rp2350_sdio_rx_poll(uint32_t *blocks_complete);
 
 // Start transferring data from memory to SD card
 // Memory buffer must be aligned to word boundary
+// The DMA interrupt handler sends all the blocks and waits for the card to accept them,
+// so the transfer completes even if rp2350_sdio_tx_poll() is not called.
 sdio_status_t rp2350_sdio_tx_start(const uint8_t *buffer, uint32_t num_blocks, uint32_t blocksize);
 
 // Check if transmission is complete
+// Returns SDIO_BUSY while transferring, SDIO_OK when done and error on failure.
+// Transfers that do not complete within SDIO_TRANSFER_TIMEOUT_US are detected only here.
 // If blocks_complete is not NULL, it will store how many blocks have been sent.
 sdio_status_t rp2350_sdio_tx_poll(uint32_t *blocks_complete);
 
@@ -294,6 +306,30 @@ sd_max_speed_callback_t rp2350_sdio_get_max_speed_callback(void);
 // When a transfer to/from buffer is detected, callback gets called during transfer.
 typedef void (*sd_callback_t)(uint32_t bytes_complete);
 void rp2350_sdio_sdfat_set_callback(sd_callback_t func, const uint8_t *buffer);
+
+// Write buffering lets SdioCard::writeSectors() return as soon as the data has been copied
+// to the write buffer, while the card is still being written in the background.
+// Enable it only around the last write before the application wants to continue with other
+// work, and disable it again afterwards. While it is enabled:
+//   - writeSectors() writes the part of the request that does not fit in the buffer
+//     directly, and buffers the rest.
+//   - syncDevice() does not wait for a buffered write to complete.
+// Any other SdioCard operation completes a buffered write before it starts.
+// If the card reports an error for a buffered write, the sectors are written again
+// one by one before the data is discarded from the buffer. Failures that remain after
+// the retry are reported with SDIO_CRITMSG().
+// Has no effect if SDIO_SDFAT_WRITE_BUFFER is 0.
+void rp2350_sdio_sdfat_set_write_buffering(bool enable);
+
+// Check whether a buffered write has completed, and retry it if it failed.
+// Call this regularly from the main loop, so that a failed write is retried soon.
+// Does not wait while the write is still in progress.
+void rp2350_sdio_sdfat_poll(void);
+
+// Number of buffered writes since startup that failed even after retry, so that their
+// data was not written. To make sure that all buffered data has been written, call
+// syncDevice() and then check whether this count has changed.
+uint32_t rp2350_sdio_sdfat_get_write_buffer_failures(void);
 #endif
 
 
