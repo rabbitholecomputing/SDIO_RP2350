@@ -44,6 +44,10 @@ static int g_sdio_clk_hz;
 static uint32_t g_sdio_crc_failure_count;
 static rp2350_sdio_mode_t g_sdio_max_clk_mode = SDIO_DEFAULT_SPEED;
 static rp2350_sdio_mode_t g_sdio_active_clk_mode;
+static uint32_t g_sdio_write_cmd_sector; // First sector of the most recent WRITE_MULTIPLE_BLOCK command
+
+// SEND_NUM_WR_BLOCKS: number of blocks the card stored in the last multi-block write
+static const uint8_t SDIO_ACMD22 = 22;
 
 #if SDIO_SDFAT_PREFETCH_BUFFER >= SDIO_BLOCK_SIZE
 #define USE_PREFETCH
@@ -260,6 +264,44 @@ static bool write_single_sector(SdioCard *card, uint32_t sector, const uint8_t *
         sdiocard_error_monitor(card, g_sdio_error);
         return false;
     }
+}
+
+// Ask the card how many blocks of the last WRITE_MULTIPLE_BLOCK command it stored
+// without errors (ACMD22, SEND_NUM_WR_BLOCKS). The count starts at the command's first
+// sector, g_sdio_write_cmd_sector. The transfer must have been stopped first.
+static bool read_num_written_blocks(uint32_t *count)
+{
+    uint32_t reply;
+    if (!checkReturnOk(rp2350_sdio_command_u32(CMD55, g_sdio_rca, &reply, 0)) ||
+        !checkReturnOk(rp2350_sdio_command_u32(SDIO_ACMD22, 0, &reply, SDIO_FLAG_STOP_CLK)))
+    {
+        rp2350_sdio_stop();
+        return false;
+    }
+
+    // The reply is a single 32-bit big-endian number.
+    uint32_t data = 0;
+    if (!checkReturnOk(rp2350_sdio_rx_start((uint8_t*)&data, 1, 4)))
+    {
+        rp2350_sdio_stop();
+        return false;
+    }
+
+    do {
+        g_sdio_error = rp2350_sdio_rx_poll(NULL);
+    } while (g_sdio_error == SDIO_BUSY);
+
+    rp2350_sdio_stop();
+
+    if (g_sdio_error != SDIO_OK)
+    {
+        SDIO_ERRMSG("SEND_NUM_WR_BLOCKS failed", g_sdio_error, 0);
+        return false;
+    }
+
+    // DMA stores the bytes in the order they were received
+    *count = __builtin_bswap32(data);
+    return true;
 }
 
 // Check that bidirectional data communication with the SD card works.
@@ -1145,6 +1187,7 @@ bool SdioCard::writeStart(uint32_t sector)
 
     m_curState = WRITE_STATE;
     m_curSector = sector;
+    g_sdio_write_cmd_sector = sector;
 
     return true;
 }
@@ -1468,6 +1511,10 @@ bool SdioCard::writeSectors(uint32_t sector, const uint8_t* src, size_t n)
         {
             sd_callback_t callback = get_stream_callback(src, SDIO_BLOCK_SIZE * n, false, sector);
 
+            // Blocks handed back to the caller through the callback. The caller may reuse
+            // their memory at once, for example to receive the next data from the SCSI bus.
+            uint32_t blocks_released = 0;
+
             do {
                 uint32_t blocks_done;
                 g_sdio_error = rp2350_sdio_tx_poll(&blocks_done);
@@ -1475,6 +1522,7 @@ bool SdioCard::writeSectors(uint32_t sector, const uint8_t* src, size_t n)
                 if (callback)
                 {
                     callback(g_sd_callback.bytes_start + SDIO_BLOCK_SIZE * blocks_done);
+                    blocks_released = blocks_done;
                 }
             } while (g_sdio_error == SDIO_BUSY);
 
@@ -1485,9 +1533,42 @@ bool SdioCard::writeSectors(uint32_t sector, const uint8_t* src, size_t n)
             }
             else
             {
-                SDIO_ERRMSG("writeSectors multi-block failed", sector, g_sdio_error);
+                // Capture the status before stopTransmission() overwrites g_sdio_error
+                sdio_status_t err = g_sdio_error;
+                SDIO_CRITMSG("SD card multi-block write failed, retrying from sector", sector + blocks_released, err);
                 stopTransmission(true);
-                sdiocard_error_monitor(this, g_sdio_error);
+
+                if (blocks_released > 0)
+                {
+                    // The released blocks were accepted by the card (good CRC status), but a
+                    // write error can still leave some of them unstored. Their data may be
+                    // gone from the buffer, so they cannot be written again: fail instead.
+                    uint32_t stored = 0;
+                    uint32_t sent = sector + n - g_sdio_write_cmd_sector;
+                    if (!read_num_written_blocks(&stored) || stored > sent)
+                    {
+                        SDIO_CRITMSG("Could not check which sectors the SD card stored, assuming the accepted ones",
+                                     g_sdio_write_cmd_sector, stored);
+                    }
+                    else if (g_sdio_write_cmd_sector + stored < sector + blocks_released)
+                    {
+                        SDIO_CRITMSG("SD card did not store sectors whose data was already released, write failed",
+                                     g_sdio_write_cmd_sector + stored, sector + blocks_released);
+                        sdiocard_error_monitor(this, err);
+                        g_sdio_error = err;
+                        return false;
+                    }
+                }
+
+                // Count CRC errors even if the retry below succeeds. This reinitializes
+                // the card after too many errors, so it must come after the check above.
+                sdiocard_error_monitor(this, err);
+
+                // Rewriting the released blocks from src would store whatever the caller
+                // has put there since, so retry only the rest.
+                sector += blocks_released;
+                src += SDIO_BLOCK_SIZE * blocks_released;
+                n -= blocks_released;
                 // Fall through to retry sector-by-sector
             }
         }
@@ -1620,13 +1701,20 @@ bool SdioCard::readSectors(uint32_t sector, uint8_t* dst, size_t n)
         {
             sd_callback_t callback = get_stream_callback(dst, SDIO_BLOCK_SIZE * n, true, sector);
 
+            // Blocks handed to the caller through the callback, which may already be
+            // sending them on, for example to the SCSI bus.
+            uint32_t blocks_released = 0;
+
             do {
                 uint32_t blocks_done;
                 g_sdio_error = rp2350_sdio_rx_poll(&blocks_done);
-        
-                if (callback)
+
+                // On an error blocks_done can include a block that failed its checksum.
+                // While the status is SDIO_BUSY or SDIO_OK, all counted blocks are verified.
+                if (callback && (g_sdio_error == SDIO_BUSY || g_sdio_error == SDIO_OK))
                 {
                     callback(g_sd_callback.bytes_start + SDIO_BLOCK_SIZE * blocks_done);
+                    blocks_released = blocks_done;
                 }
             } while (g_sdio_error == SDIO_BUSY);
 
@@ -1640,10 +1728,16 @@ bool SdioCard::readSectors(uint32_t sector, uint8_t* dst, size_t n)
             {
                 // Capture the status before stopTransmission() overwrites g_sdio_error
                 sdio_status_t err = g_sdio_error;
-                SDIO_ERRMSG("readSectors multi-block failed", sector, err);
+                SDIO_CRITMSG("SD card multi-block read failed, retrying from sector", sector + blocks_released, err);
                 stopTransmission(true);
                 // Count CRC errors even if the sector-by-sector retry below succeeds
                 sdiocard_error_monitor(this, err);
+
+                // The released blocks are verified and may be in use by the caller, so
+                // don't read them into the buffer again.
+                sector += blocks_released;
+                dst += SDIO_BLOCK_SIZE * blocks_released;
+                n -= blocks_released;
                 // Fall through to retry sector-by-sector
             }
         }
