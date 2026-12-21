@@ -160,10 +160,28 @@ static uint8_t sdio_crc7(const uint8_t *data, int num_bytes)
 }
 
 
+// Add one 32-bit word to the 4-bit CRC16 checksum below.
+// Same as one step of its loops, for word counts they do not handle.
+static inline uint64_t sdio_crc16_4bit_step(uint64_t crc, uint32_t word)
+{
+    uint32_t data_in = __builtin_bswap32(word);
+    uint32_t data_out = crc >> 32;
+    crc <<= 32;
+
+    uint64_t xor32 = data_out ^ data_in;
+    xor32 ^= (xor32 >> 16);
+    uint64_t xor64 = xor32;
+    crc ^= xor64;
+    crc ^= xor64 << (5 * 4);
+    crc ^= xor64 << (12 * 4);
+    return crc;
+}
+
 // Calculate the CRC16 checksum for parallel 4 bit lines separately.
 // When the SDIO bus operates in 4-bit mode, the CRC16 algorithm
 // is applied to each line separately and generates total of
 // 4 x 16 = 64 bits of checksum.
+// Any word count works, also an odd one such as the 4-byte reply to ACMD22.
 __attribute__((optimize("O3")))
 static uint64_t sdio_crc16_4bit_checksum(uint32_t *data, uint32_t num_words)
 {
@@ -173,7 +191,7 @@ static uint64_t sdio_crc16_4bit_checksum(uint32_t *data, uint32_t num_words)
     uint32_t *end = data + num_words;
     while (data < end)
     {
-        for (int unroll = 0; unroll < 4; unroll++)
+        for (int unroll = 0; unroll < 4 && data < end; unroll++)
         {
             // Each 32-bit word contains 8 bits per line.
             // Reverse the bytes because SDIO protocol is big-endian.
@@ -211,7 +229,15 @@ static uint64_t sdio_crc16_4bit_checksum(uint32_t *data, uint32_t num_words)
 #else
     uint32_t clo = 0, chi = 0;
 
+    // The loop handles 2 words per pass and stops only when the count reaches
+    // exactly zero, so give it an even count and do any last word separately.
+    // Called with an odd count, it would run on through memory until it faults.
+    uint32_t pair_words = num_words & ~1u;
+    uint32_t *last_word = data + pair_words;
+
     // Handles 2 words interleaved to avoid result use latency
+    if (pair_words > 0)
+    {
     asm(R"(
         ldm %[data]!, {r0, r4}          // Load source words to r0 and r4
 
@@ -231,10 +257,16 @@ static uint64_t sdio_crc16_4bit_checksum(uint32_t *data, uint32_t num_words)
         eor %[clo], r5, r5, lsl #20     //              crc ^= xor64 << 20 (low part)
         eor %[chi], %[chi], r5, lsl #16 //              crc ^= xor64 << 48, chi is now done
         bne 1b                          // Loop until num_words = 0
-    )" : [cnt] "+r"(num_words), [data] "+r"(data), [clo] "+r"(clo), [chi] "+r"(chi)
+    )" : [cnt] "+r"(pair_words), [data] "+r"(data), [clo] "+r"(clo), [chi] "+r"(chi)
        : : "r0", "r1", "r4", "r5", "memory");
+    }
 
     crc = ((uint64_t)chi << 32) | clo;
+
+    if (num_words & 1)
+    {
+        crc = sdio_crc16_4bit_step(crc, *last_word);
+    }
 #endif
 
     return crc;
